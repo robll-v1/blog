@@ -1,0 +1,20 @@
+{
+  "slug": "memory-plaza",
+  "title": "Memory Plaza Postcards",
+  "summary": "以旧天线群为背景的失真明信片系列，像压抑已久的回忆突然冲进心脏。",
+  "accent": "#ff9a5c",
+  "shots": [
+    {
+      "id": "plaza-one",
+      "title": "Static Bloom",
+      "description": "在废弃天线群夜间爆出的小型等离子花束，像勇敢的噪点。",
+      "palette": ["#130a16", "#ff9a5c", "#6de3ff"]
+    },
+    {
+      "id": "plaza-two",
+      "title": "Once More, With Code",
+      "description": "把 HOLO-warden 的灯语翻译成手写符号，覆写在胶片上。",
+      "palette": ["#040812", "#ffe66d", "#9c6dff"]
+    }
+  ]
+}

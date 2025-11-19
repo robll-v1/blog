@@ -1,0 +1,24 @@
+{
+  "slug": "neon-dreams",
+  "title": "霓虹梦行者",
+  "tagline": "一个可以把梦境卖作武器的少女、一个失忆的赏金猎人、以及一场覆盖整座都市的意识风暴。",
+  "status": "连载中",
+  "tags": ["赛博朋克", "心理悬疑", "意识共享"],
+  "accent": "#ff4ecd",
+  "coverColor": "#142042",
+  "city": "上城 · 星辰脊线",
+  "chapters": [
+    {
+      "slug": "neon-dreams-chapter-1",
+      "title": "第一章 · 霓虹雨后的约定",
+      "file": "chapter-01.mdx",
+      "excerpt": "猎人洛行在失忆的第三天，再次在梦里看到了那张被抹除的脸。"
+    },
+    {
+      "slug": "neon-dreams-chapter-2",
+      "title": "第二章 · 梦境银行",
+      "file": "chapter-02.mdx",
+      "excerpt": "雾霭中的梦境银行不卖资产，只放大欲望。"
+    }
+  ]
+}

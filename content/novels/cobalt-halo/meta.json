@@ -1,0 +1,18 @@
+{
+  "slug": "cobalt-halo",
+  "title": "钴蓝之环",
+  "tagline": "每当月亮缺失，整座城市的记忆会被回档三分钟，只有“钴蓝之环”乐团的成员能记得一切。",
+  "status": "短篇完结",
+  "tags": ["音乐", "时间循环", "人性"],
+  "accent": "#b1ff5c",
+  "coverColor": "#071426",
+  "city": "下城 · 旧天线群",
+  "chapters": [
+    {
+      "slug": "cobalt-halo-oneshot",
+      "title": "唯一章 · 中断的返场",
+      "file": "chapter-01.mdx",
+      "excerpt": "为了重新演奏传说中的返场曲，他们决定主动让城市回档。"
+    }
+  ]
+}

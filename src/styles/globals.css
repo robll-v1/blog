@@ -1,26 +1,47 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #030712;
+  --foreground: #f8fbff;
+  --grid-color: rgba(47, 240, 255, 0.08);
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-sans);
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Menlo", monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 body {
-  background: var(--background);
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-sans), system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-image:
+    radial-gradient(circle at top, rgba(255, 78, 205, 0.25), transparent 45%),
+    linear-gradient(120deg, rgba(21, 30, 54, 0.95), rgba(3, 7, 18, 0.95)),
+    repeating-linear-gradient(0deg, transparent 0, transparent 12px, var(--grid-color) 12px, var(--grid-color) 13px);
+}
+
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 20% 20%, rgba(47, 240, 255, 0.12), transparent 35%),
+    radial-gradient(circle at 80% 10%, rgba(255, 78, 205, 0.1), transparent 35%);
+  mix-blend-mode: screen;
+}
+
+::selection {
+  background-color: rgba(255, 78, 205, 0.35);
+  color: #fff;
 }

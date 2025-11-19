@@ -1,0 +1,26 @@
+{
+  "slug": "neon-rain",
+  "title": "Neon Rain Sketchbook",
+  "summary": "记录雨夜与粒子光栅的长曝光系列，用残影去描摹角色尚未写完的故事。",
+  "accent": "#2ff0ff",
+  "shots": [
+    {
+      "id": "rain-lag",
+      "title": "Lag",
+      "description": "使用延迟快门记录雨滴在伪全息屏幕上的折射轨迹。",
+      "palette": ["#1a0b2e", "#ff4ecd", "#35ffe0"]
+    },
+    {
+      "id": "pulse",
+      "title": "Pulse",
+      "description": "以极短曝光捕捉到 Aurora 走过街口时的心跳偏移。",
+      "palette": ["#050914", "#6de3ff", "#ffe66d"]
+    },
+    {
+      "id": "afterimage",
+      "title": "Afterimage",
+      "description": "梦境银行关闭前最后一次光栅扫描，记录在破碎胶片上。",
+      "palette": ["#0a1f2f", "#9c6dff", "#ff9a5c"]
+    }
+  ]
+}
