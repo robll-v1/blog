@@ -1,0 +1,280 @@
+---
+slug: "mo-bigdata-i4-q7-canary-pr-2014"
+title: "From a Scheduling Hypothesis to a Fail-Closed Canary: PR #2014 Retrospective"
+published: "2026-12-09"
+tags:
+  - MatrixOne
+  - Performance
+  - CI/CD
+  - A/B Testing
+summary: "How mo-nightly-regression PR #2014 turns a modeled 43–54 minute Big Data 10Y scheduling opportunity into a manual, evidence-gated I4/Q7 A/B experiment without changing the default nightly DAG."
+---
+
+[PR #2014](https://github.com/matrixorigin/mo-nightly-regression/pull/2014), **“perf(bigdata): add manual opt-in 10Y I4/Q7 A/B canary (#2006)”**, was merged on December 9, 2026. It changes the MatrixOne nightly-regression harness, not the database kernel.
+
+The central idea is easy to state: `Insert 04 · Com PK Index` (**I4**) currently waits for both `Insert 03 · PK Index` (**I3**) and `Query 07 · DDL` (**Q7**). I4 needs I3's output, but I4 and Q7 operate on disjoint tables. Starting I4 once its I3 input is ready and letting it overlap Q7 could therefore shorten the critical path.
+
+The important engineering decision is how cautiously the PR tests that idea. It does **not** change scheduled nightly behavior and does **not** claim a measured performance win. Instead, it adds a manual A/B experiment with server-side timing, positive-overlap proof, resource-safety gates, and fail-closed reporting.
+
+> **Status boundary:** the merged PR delivers and offline-tests the experiment harness. The paired live TKE runs, measured saving, and any decision to change the scheduled DAG remain follow-up work under [issue #2006](https://github.com/matrixorigin/mo-nightly-regression/issues/2006). The often-quoted **43m 14s–54m 17s** range is a model based on historical job timelines, not an A/B result.
+
+## 1. The problem: a dependency creates two serialized gaps
+
+Before this PR, the relevant part of the `Big Data 10Y` DAG was effectively:
+
+```text
+I3 ───────────────────┐
+                      ├──> I4 ──┐
+Q7 ───────────────────┘         ├──> I2 and I7 ──> later cases
+                           Q9 ──┘
+```
+
+I4 also depends on initialization, database preparation, and the required load jobs, but the key observation is its dependency on both I3 and Q7. In the historical runs examined in issue #2006, I3 finished while Q7 was still executing. I4 nevertheless had to remain idle until Q7 completed. Later, Q9 often finished before I4, leaving I4 as the remaining blocker for I2 and I7.
+
+The workload inventory made an overlap plausible:
+
+- I4 reads `big_data_test.table_with_pk_for_load_1B` and writes `big_data_test.table_with_com_pk_index_for_insert_1B`.
+- Q7 operates on `big_data_test.table_basic_for_alter_1B` and its derived index and column objects.
+- The two cases therefore share no table according to that inventory.
+
+Disjoint tables remove one obvious source of data conflict, but they do not prove that concurrent execution is safe or faster. Both cases still consume shared CPU, memory, storage, and other database resources.
+
+## 2. What the historical runs actually showed
+
+Issue #2006 examined four `Big Data 10Y` runs in which I3, Q7, I4, and Q9 all executed. The timings came from the GitHub Actions jobs API.
+
+| Run | I3 finished → Q7 finished | Q9 finished → I4 finished | Modeled saving |
+| --- | ---: | ---: | ---: |
+| [47536912734, attempt 2](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47536912734/attempts/2) | 1h 03m 53s | 52m 04s | **52m 04s** |
+| [47667709844](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47667709844) | 1h 06m 26s | 54m 17s | **54m 17s** |
+| [47366445464](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47366445464) | 1h 11m 37s | 43m 14s | **43m 14s** |
+| [47027091600](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47027091600) | 46m 56s | 48m 45s | **46m 56s** |
+
+The model assumes that moving I4 into the post-I3 slot leaves its duration unchanged. Under that assumption, the saving is the smaller of the two gaps: I4 can finish earlier, but I2 and I7 still need Q9 as well.
+
+That assumption is precisely what needed testing. The same historical artifacts showed:
+
+- peak memory across the three CN pods of **32.90–39.78 GiB** while I3 and Q7 ran;
+- peak CN memory of **34.04–40.72 GiB** while I4 ran separately;
+- a 55 GiB memory limit for each CN and the TN;
+- zero pod restarts in those four runs.
+
+On the `main` run, CN memory reached 40.72 GiB (74.04%) during I4 alone and 41.42 GiB (75.31%) at another point during `Query 06 · Bykey`. These were not measurements of I4/Q7 overlap. They were a warning that simply assuming spare capacity would be unsafe.
+
+There was a second measurement trap: selected runs historically did not require reproduction of the normal overlap gates. A manual `case_ids=I3,I4,Q7` run could therefore pass without proving that I4 and Q7 actually overlapped. A green selected run was not automatically an A/B experiment.
+
+## 3. The design: opt in explicitly, preserve the default
+
+The PR adds three `workflow_dispatch` inputs to `.github/workflows/big-data-case-jobs.yml`:
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `canary_i4_after_i3` | `false` | Uses the canary I4 DAG, records timing, and enforces the overlap and safety witness. |
+| `i4_control_timing` | `false` | Keeps the original DAG but explicitly records the control-arm I4 completion timing. |
+| `i4_baseline_completion_us` | empty | Optionally supplies the control timing to a canary run so its report can calculate the A/B delta. |
+
+The workflow enforces several important constraints:
+
+- The canary and control-timing options are valid only for manual `nightly_1b` or `full_1b` execution routes.
+- They are mutually exclusive.
+- Both require I3, I4, and Q7 in the selected plan.
+- The baseline is a non-negative integer value, is meaningful only for the canary, and is optional; without it, the canary still reports its own timing but has no control delta.
+- Invalid selections fail during plan resolution, before environment provisioning.
+- Scheduled runs and default manual runs continue to use the original `insert04` job, in which I4 still waits for Q7.
+
+Rather than rewriting the existing job, the workflow now has two mutually exclusive I4 job definitions:
+
+```text
+Default: insert04
+needs: [init, insert03, query07, prepare_database, load01..load05]
+
+Canary:  insert04_canary
+needs: [init, insert03, prepare_database, load01..load05]
+```
+
+Both invoke the same case action and preserve the existing result checks. The canary removes only the Q7 dependency. Downstream I2 and I7, finalization, reporting, and cleanup are made aware of both possible I4 nodes. Q2 still waits for I3 and Q7; the PR does not redesign the rest of the workflow.
+
+The case-selection protocol also carries an explicit `i4_after_i3:` trial identity. This keeps the canary semantics intact across preflight, execution, and reporting instead of treating it as an ordinary selected run. The I4/Q7 pair is added to the required overlap contract for the canary, while the normal admission and correctness contracts remain in force.
+
+## 4. Measurement: use database time, not job-start guesses
+
+A GitHub Actions job interval includes setup, artifact handling, and other non-SQL work. It also cannot, by itself, prove that two SQL workloads intersected. The PR therefore adds server-side statement tracing for I3, I4, and Q7.
+
+The strict SQL runner places unique trace markers around the business SQL on the same session. Reporting then reads `system.statement_info` and uses UTC `request_at` and `response_at` timestamps to reconstruct the execution windows. This provides the basis for two different measurements.
+
+### 4.1 The A/B completion metric
+
+For an explicitly requested control or canary arm, the report calculates:
+
+```text
+i4_completion_after_i3_us
+  = latest I4 SQL response_at - latest I3 SQL response_at
+```
+
+When a control baseline is supplied, the canary report also calculates:
+
+```text
+i4_completion_delta_vs_baseline_us
+  = canary i4_completion_after_i3_us - control baseline
+```
+
+A **negative** delta means that I4 completed earlier relative to I3 in the canary. This is a SQL-completion metric, not a claim about total workflow wall-clock time.
+
+If an explicit control or canary run passes its business checks but cannot produce the requested timing, the report becomes `ABORT` rather than silently returning `PASS` without the measurement. Ordinary nightly reports retain their previous behavior and do not require this new field.
+
+### 4.2 The positive-overlap witness
+
+For the canary, the report requires a positive intersection between **I4's first SQL statement** and Q7's SQL statements. It also checks that I4 did not begin before I3 completed.
+
+This deliberately separates two questions:
+
+1. **Did the intended scheduling change really happen?** The first-statement intersection answers this.
+2. **Was the complete concurrent workload safe?** Resource and health checks cover all actual I4/Q7 SQL intersections, including later I4 statements.
+
+Missing statement timing, missing positive overlap, or an I4 start before I3 completion all invalidate the canary witness.
+
+## 5. Safety: missing or unsafe evidence fails the canary
+
+The resource design is intentionally stricter than “the pod did not crash.”
+
+During every actual I4/Q7 SQL overlap, the canary evaluates sampled **main-container** memory for the expected three CN pods and one TN pod. It validates namespace and pod identities, per-pod limits, metric timestamps, and sampling completeness. The monitor must have stopped cleanly with complete metrics observation; partial evidence is not treated as success.
+
+The report exposes CN and TN memory usage, limits, ratios, and CN headroom. The hard memory threshold is per CN:
+
+```text
+every sampled CN main-memory usage / that CN's own memory limit < 0.80
+```
+
+The comparison is strict: usage at exactly 80% fails. TN memory is reported, while the explicit 80% headroom gate applies to CN memory. Missing or invalid usage/limit evidence also fails the gate.
+
+The witness additionally records observed pod restarts and OOM kills and requires health evidence covering the resource-overlap window. Any restart, any OOM kill, missing health evidence, incomplete resource sampling, or unsafe CN headroom makes the canary `ABORT`.
+
+This is the key fail-closed principle: **an experiment cannot become green merely because the evidence needed to evaluate it is absent.**
+
+The PR does not add automatic recovery, retry failed INSERTs, suppress an original OOM, or bypass result comparison, golden checks, final row checks, and admission limits. It also preserves the earlier #2009 fixes in overlapping files, including bounded disk-exec retries, sanitized diagnostics, and zero-SQL `ABORT` receipt reporting.
+
+## 6. How to run the paired A/B experiment
+
+The documented procedure is to dispatch the workflow twice with the same MatrixOne commit, assets revision, harness revision, placement policy, and case selection.
+
+### Control arm
+
+- Use `case_ids=I3,I4,Q7`, or leave `case_ids` blank for a full run.
+- Set `i4_control_timing=true`.
+- Leave `canary_i4_after_i3=false`.
+- Require a passing control report and record `i4_completion_after_i3_us`.
+
+The control uses the original DAG. It does not need to satisfy the canary-only positive-overlap witness.
+
+### Canary arm
+
+- Use the same product, assets, harness, placement, and case selection.
+- Set `canary_i4_after_i3=true`.
+- Leave `i4_control_timing=false`.
+- Copy the control value into `i4_baseline_completion_us` when a delta is required.
+- Require both the normal business checks and `i4_q7_overlap_witness` to pass.
+
+One subtlety: `case_ids` is a requested root set, not necessarily the complete execution set. The documented selected plan for `I3,I4,Q7` also pulls required prerequisites, producing `L1,L2,I3,I4,I6,Q7`—six cases and 68 statements.
+
+A valid comparison must therefore inspect more than the workflow's final green badge:
+
+1. both arms pass I3, I4, and Q7 with the same correctness checks;
+2. the canary proves real first-statement overlap;
+3. the canary passes CN headroom, pod-health, restart, and OOM gates;
+4. the report contains the timing delta and the I4/Q7 durations needed for interpretation;
+5. the resulting live run IDs and measurements are recorded before any scheduled-DAG proposal.
+
+## 7. The review history is where the robustness came from
+
+The final code is best understood through the three commits and the false-green cases caught during review.
+
+### Commit 1: `c3b7eed` — the initial canary
+
+The first commit implemented the manual DAG split, timing, witness, resource reporting, documentation, tests, and generated test-control metadata. Review confirmed that the default graph and correctness contracts were preserved, but reproduced two dangerous false-green outcomes.
+
+**False green 1: high memory without an OOM still passed.** A CN sample at 54 GiB with a 55 GiB limit produced `PASS`, because the implementation recorded usage but did not evaluate it against each pod's own limit. Zero restarts showed survival, not sufficient headroom.
+
+**False green 2: an explicit control request could pass without a baseline.** A control selection missing the required cases, or a report missing statement timing, could succeed without producing `i4_timing`.
+
+### Commit 2: `f0f4150` — enforce headroom and explicit timing
+
+The follow-up introduced per-pod memory-limit validation, the strict per-CN 80% threshold, early control/canary selection validation, `ABORT` on missing requested timing, and workflow propagation of control as well as canary report failures. Negative tests covered 54 GiB out of 55 GiB, the exact threshold boundary, and missing limits.
+
+A second review then found a more subtle windowing bug: resource checks used only the first I4 statement's overlap with Q7. The pinned I4 workload also executes a later `SELECT COUNT(*)`. A 54 GiB spike during that second statement could therefore be missed even while Q7 was still active.
+
+### Commit 3: `cf288b1` — separate the witness window from the safety window
+
+The final commit retained the narrow first-statement check as proof of scheduling overlap, but moved memory and pod-health coverage to **all actual I4/Q7 SQL intersections**. Idle gaps between statements are deliberately excluded.
+
+The final reviewer replayed three useful boundaries:
+
+- a 54 GiB / 55 GiB sample during I4's second statement aborts, even with no OOM or restart;
+- health evidence ending before that overlap aborts;
+- the same spike only in an idle inter-statement gap is not counted as an in-window peak, and the fixture passes with the expected 30 MiB peak.
+
+Approval followed for the **manual experiment only**. The reviewer explicitly noted that this was neither evidence of a performance win nor approval to enable the canary in scheduled nightly runs.
+
+## 8. Verification and repository scope
+
+The PR changed 21 files, with 1,311 additions and 71 deletions. Most changes fall into five groups:
+
+- workflow routing, DAG wiring, reporting, and cleanup;
+- selected-case planning and canary identity propagation;
+- strict SQL statement tracing and server-side timing reconstruction;
+- resource/pod-health capture and witness evaluation;
+- focused regression tests, documentation, and regenerated test-control metadata.
+
+The generated `test-control/generated/manifest.json` and five `test-control/views/*.md` files were regenerated after adding `insert04_canary` to `test-control/declarations/job-roles.yaml`, rather than treated as independent hand-written logic.
+
+The verification claims also have a time dimension:
+
+- At the initial `c3b7eed` revision, the PR description records 850 passed tests and four fixture skips across the Big Data and strict-harness suites, including all 23 focused #2009 regressions. It also records workflow linting, additional Insert 1Y, assigned-scale, cleanup and shell tests, and successful idempotent test-control generation and validation.
+- During the subsequent fixes, the author reported 300 passed and 15 skipped tests for the focused final-revision pytest run, plus test-control validation and `git diff --check`.
+- In final review, the reviewer reported 44 passed and six skipped tests in `test_case_selection.py`, together with the adversarial report replays described above.
+
+These are strong offline checks of the harness and its failure boundaries. They are not substitutes for the live paired A/B acceptance criteria.
+
+## 9. What this PR does—and does not—prove
+
+### Delivered by the merge
+
+- A manual way to start I4 after I3 without waiting for Q7.
+- An explicit control-timing path for a comparable baseline.
+- Unchanged scheduled and default-manual DAG behavior.
+- Server-side SQL timing and positive-overlap evidence.
+- Fail-closed timing, memory-headroom, pod-health, restart, and OOM gates.
+- Regression coverage for the major false-green paths found in review.
+
+### Still requiring live evidence
+
+- Whether I4 and Q7 overlap successfully on the intended TKE environment.
+- Whether both arms preserve correctness under identical product, assets, and harness pins.
+- Whether concurrent execution satisfies the resource criteria outside offline fixtures.
+- How much time, if any, the canary saves relative to the control.
+- Whether the result justifies changing the scheduled DAG.
+
+That is why the PR says `Refs #2006`, not `Fixes #2006`. A scheduled rollout remains a separate decision that must cite the measured A/B run IDs.
+
+## 10. Retrospective: the main engineering lessons
+
+**A scheduling model is a hypothesis, not a benchmark.** The historical 43–54 minute range identified a valuable experiment, but only a paired run can establish the real effect.
+
+**A DAG edge is not an overlap witness.** Server-side statement intervals provide much stronger evidence than job ordering or a green selected run.
+
+**No OOM is not the same as safe headroom.** The 54 GiB / 55 GiB review case shows why a green health check needs an explicit resource threshold.
+
+**The proof window and the safety window can differ.** The first I4 statement proves that the intended overlap began; all overlapping I4 statements must be considered when evaluating resource safety.
+
+**Explicit measurement requests must fail closed.** If a user asks for a control baseline or canary witness, silently omitting that result should never produce `PASS`.
+
+**Default-off is a rollout strategy, not a lack of ambition.** The PR makes experimentation possible without exposing every scheduled run to an unmeasured concurrency risk.
+
+In short, PR #2014's real contribution is disciplined experiment infrastructure. It converts an attractive scheduling idea into a reproducible question with explicit evidence, safety boundaries, and a separate decision gate for production-like nightly adoption.
+
+## References
+
+- [PR #2014: manual opt-in 10Y I4/Q7 A/B canary](https://github.com/matrixorigin/mo-nightly-regression/pull/2014)
+- [Issue #2006: observed evidence, model, objectives, and acceptance criteria](https://github.com/matrixorigin/mo-nightly-regression/issues/2006)
+- [Final PR head commit `cf288b19`](https://github.com/matrixorigin/mo-nightly-regression/commit/cf288b19cf25c91c3e20f0a5d198aa9a1ef4e640)
+- [Merge commit `f874de4c`](https://github.com/matrixorigin/mo-nightly-regression/commit/f874de4c0675af33f8201a84a8e3d3dad62874e1)
+- [Documented canary procedure in `SELECTED_CASES.md`](https://github.com/matrixorigin/mo-nightly-regression/blob/cf288b19cf25c91c3e20f0a5d198aa9a1ef4e640/script/tke/bigdata/SELECTED_CASES.md#manual-i4q7-canary)
