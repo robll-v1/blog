@@ -50,7 +50,7 @@ Issue #2006 examined four `Big Data 10Y` runs in which I3, Q7, I4, and Q9 all ex
 | [47366445464](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47366445464) | 1h 11m 37s | 43m 14s | **43m 14s** |
 | [47027091600](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47027091600) | 46m 56s | 48m 45s | **46m 56s** |
 
-The model assumes that moving I4 into the post-I3 slot leaves its duration unchanged. Under that assumption, the saving is the smaller of the two gaps: I4 can finish earlier, but I2 and I7 still need Q9 as well.
+The model assumes that moving I4 into the post-I3 slot leaves its duration unchanged. Under that assumption, the saving is the smaller of the two gaps: I4 can finish earlier, but I2 and I7 still need Q9 as well. The W13 strategy pack translated the same model into an estimated **≈5.8 cluster-hours per week**; that weekly figure inherits the unchanged-duration assumption and is not a measured A/B saving.
 
 That assumption is precisely what needed testing. The same historical artifacts showed:
 

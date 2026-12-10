@@ -142,7 +142,7 @@ The PR's verification record includes:
 
 Approval reported Required CI and the exact two-CN BVT selections **13/13 and 58/58** passing. The reviewer did not independently rerun the author's focused cutoff/F64 checks or equivalent-result performance measurements, and this article does not relabel those author-reported results as independent reproduction.
 
-The most important remaining boundary is the original workload. Issue #34122's post-merge follow-up requests an isolated replay of the **715,679-row ANLI TKE case**. The original Nightly run-7 artifact discarded divergent row IDs and scores, so it cannot prove the exact first divergence by itself. Worker-assignment stability tracked by #29319 is a separate concern.
+The most important remaining boundary is the original workload. Issue #34122's post-merge follow-up requests an isolated **15-round replay of the 715,679-row multi-CN ANLI TKE case**. The original Nightly run-7 artifact discarded divergent row IDs and scores, so it cannot prove the exact first divergence by itself. A later compatibility audit therefore classified the result as **CONDITIONAL PASS at merge commit `80c6e35`**: the local adversarial and race evidence passed, a QA handoff comment was posted, and the issue remained open pending that original-topology replay. Worker-assignment stability tracked by #29319 is a separate concern.
 
 ## 9. Retrospective: the engineering lessons
 

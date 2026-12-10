@@ -117,14 +117,18 @@ The author reported:
 - `pkg/proxy`: **355 top-level tests and 307 subtests**, with no failures or skips;
 - `pkg/frontend`: **3,212 top-level tests and 6,330 subtests**, with no failures and one pre-existing skip;
 - owning-package race tests, `go vet`, formatting, and diff checks;
-- a standalone `mo-service` PHP/mysqlnd check in which `PROTO-R06` moved from failure to pass and all 13 surrounding protocol cases passed;
+- a standalone `mo-service` PHP 8.4.28/mysqlnd check in which `PROTO-R06` moved from failure to pass and the focused Wave-1 protocol selection finished **13/13 PASS**;
 - a real Proxy + CN cached-connection receipt showing `0x0812` under the initial defaults, `0x0a10` after disabling autocommit and enabling `NO_BACKSLASH_ESCAPES`, and `0x0812` again after restoring defaults.
 
-In the cached-path receipt, cache-hit metrics, reuse of the backend socket, and an unchanged backend handshake count distinguished reuse from a fresh login. The cached login after the defaults change matched a fresh direct-CN control. A pre-SQL `COM_PING` also showed `IN_TRANS=0`; the bit appeared only after a subsequent `SELECT`.
+The cached-path receipt provides unusually concrete reuse evidence. The same CN socket was reused for the changed-default, restored-default, and uppercase `INFORMATION_SCHEMA` logins. Proxy cache hits advanced from 0 to 3 while successful CN handshakes stayed at 1. The cached login after the defaults change matched a fresh direct-CN control. A pre-SQL `COM_PING` also showed `IN_TRANS=0`; the bit appeared only after a subsequent `SELECT`.
 
 Review initially requested changes because standalone and stubbed-backend evidence did not prove the **real cached Proxy path**. Approval followed the focused real Proxy + CN receipt. The reviewer explicitly treated it as author-run evidence and did not independently repeat the runtime probe or settled review. The review also cited a passing Required CI run for the reviewed revision.
 
-Those distinctions matter. The focused runtime receipt was recorded at `3965c2a`; the final PR head was `3ab6c6d`. The historical CI link and final head should not be relabeled as a newly reproduced full-suite result.
+A later backport audit classified the evidence as **ACCEPT (PASS) for `main` at merge commit `15fb9ff`**, not as a two-branch acceptance. At audited `4.2-dev` commit `80c6e35`, the defective path was still present and no equivalent backport was found. Unless the issue is explicitly narrowed to `main`, the remaining action is a manual backport followed by `4.2-dev` verification.
+
+The focused PHP result is also not a claim of complete PHP compatibility. A broader suite snapshot at merge commit `15fb9ff` contained **90 PASS / 20 FAIL / 3 SKIP**; those other failures belong to separate compatibility gaps. PR #34179's claim is the targeted `PROTO-R06` and session-status contract.
+
+Those distinctions matter. The focused runtime receipt was recorded at `3965c2a`; the final PR head was `3ab6c6d`, and the acceptance audit identified the merge as `15fb9ff`. The historical CI link and final head should not be relabeled as a newly reproduced full-suite result.
 
 ## 9. Retrospective: the engineering lessons
 

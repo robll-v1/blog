@@ -90,6 +90,8 @@ The largest reported consumer reduction was `RESTORE DROPPED ACCOUNT`, from 5m00
 
 These numbers must not be confused with total workflow wall-clock savings or a fully green run. The same three TPCC paths failed in baseline and candidate runs, while the `mo_br` steps in those jobs passed. The comparison supports the prebuild mechanism and the seven-job aggregate; it does not establish that every Snapshot workflow job is now healthy.
 
+The pre-merge W13 strategy pack estimated **≈2.5–2.7 cluster-hours per week** from this optimization. That was a planning projection, not a measured weekly total. The observed 19m24s reduction across seven jobs in one candidate run is not directly interchangeable with critical-path cluster-hours, especially while unrelated TPCC failures remain.
+
 ## 5. Review boundaries that remained design choices
 
 Review raised three operational concerns that received explanations rather than code changes.

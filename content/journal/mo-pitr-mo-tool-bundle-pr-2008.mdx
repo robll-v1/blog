@@ -97,6 +97,8 @@ The key consumer-side comparison was:
 
 That is a reported **15m24s (21.8%)** reduction for the checkpoint job. The actual S3 workload duration remained nearly unchanged, which strengthens the interpretation that the saving came from setup removal rather than a different test result.
 
+The W13 strategy pack estimated **≈0.8 cluster-hours per week**, using roughly 15.5 minutes saved across three weekly runs. The measured per-run reduction is consistent with that model's scale, but one candidate-job comparison is still not a weekly production measurement.
+
 Attempt 1 failed during setup because of a cold-node CN image-pull timeout; the `mo-tool` producer and cleanup succeeded. After `gh run rerun --failed`, Attempt 2 reused Attempt 1's `mo-tool-linux-amd64-48004526579-1` artifact with SHA-256 verification. This demonstrates the intended rerun path rather than merely documenting it.
 
 ## 6. The result is one job improvement, not an all-green run

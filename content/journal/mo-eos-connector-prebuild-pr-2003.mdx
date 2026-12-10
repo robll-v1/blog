@@ -117,6 +117,8 @@ Final-head Linux contracts and Test Control Inventory checks passed. The final c
 
 The first scheduled official cache save and a later scheduled restore were not yet verified at that point. Consequently, the PR does not establish a full Weekly end-to-end speedup or a populated, healthy official-cache lifecycle. It establishes the off-cluster artifact design and the corrected cache isolation contract.
 
+The W13 strategy pack carried a planning estimate of **≈1.5 cluster-hours per week** for this optimization. That estimate should not be presented as realized savings until the scheduled cache save/restore lifecycle and full Weekly behavior have been measured under the final policy.
+
 ## 6. Operational boundaries
 
 GitHub and COS transports have different retry behavior. COS artifacts are attempt-scoped, consistent with per-attempt EOS namespace ownership. The documented operational guidance for COS is therefore to use a fresh run or **Re-run all jobs**, rather than expecting **Re-run failed jobs** to reuse every producer/consumer path safely.
