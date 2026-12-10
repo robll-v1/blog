@@ -1,0 +1,147 @@
+---
+slug: "mo-eos-connector-prebuild-pr-2003"
+title: "The Artifact Is Not the Only Supply Chain: PR #2003 Retrospective"
+published: "2026-12-09"
+tags:
+  - MatrixOne
+  - CI/CD
+  - Performance
+  - Build Security
+summary: "How mo-nightly-regression PR #2003 moves EOS connector builds off the live cluster and, after review, isolates the official Maven cache from custom-source dispatch runs."
+---
+
+[PR #2003](https://github.com/matrixorigin/mo-nightly-regression/pull/2003), **“perf(tke): prebuild and cache MO EOS sink connector off-cluster”**, was merged on December 9, 2026. It removes the Maven build from the live-cluster EOS regression lane and produces one verified connector JAR off-cluster.
+
+The performance motivation is clear: in baseline nightly `47664686838`, the EOS job took **42m06s**, and its native connector build consumed **37m44s**. The actual two-worker EOS case took only **126.14 seconds**. Another nightly failed in `actions/setup-java` with a network error before the regression could run.
+
+Moving the build removes that work and network dependency from the cluster-holding path. But the review history shows why the JAR's SHA-256 is not the whole supply-chain story: the dependencies used to build that JAR also need a trustworthy cache identity.
+
+## 1. Build the connector beside, not inside, the regression
+
+The new `build-eos-connector` job runs for the `main` product line with `weekly-shadow-1x2` or `eos-debug-1x1`. It needs `build-image` and can run in parallel with setup and the TP/AP lanes.
+
+Its contract is:
+
+1. check out the exact MatrixOne SHA reported by `build-image`;
+2. fail if the source revision drifts;
+3. build with the repository's checksummed Maven wrapper;
+4. require a non-empty, regular, non-symlink JAR;
+5. export the commit and SHA-256 identity;
+6. upload one JAR through the selected GitHub or COS evidence transport.
+
+`eos-sink-regression` no longer installs Java or runs Maven. It requires the producer's `success` result and never silently falls back to an in-cluster rebuild. Its timeout was reduced from 50 to 30 minutes because the large build is no longer part of that job.
+
+The campaign gate also understands the producer explicitly: `success` is required for the two eligible `main` profiles, `skipped` is expected elsewhere, and unexpected results participate in the upstream-failure calculation.
+
+## 2. Treat download and installation as a trust boundary
+
+The consumer downloads into an empty run/attempt-scoped staging directory and verifies:
+
+- the canonical MatrixOne SHA;
+- the prebuilt-source SHA;
+- the MOTR SHA;
+- the JAR's file type and non-symlink status;
+- the exact SHA-256 digest.
+
+It rejects a pre-existing JAR or symlinked target directory, then installs with mode `0644`. Checkout and `MO_SHA` now use `needs.build-image.outputs.commit_id` rather than trusting a raw dispatch input.
+
+This prevents several failure modes: source drift, corrupted transport, accidental overwrite, and execution of a test against a connector built from a different revision. It also explains why the digest check alone could not answer the review's cache concern. SHA-256 proves **which bytes arrived**, not **which dependency source produced those bytes**.
+
+## 3. The initial Maven cache had an identity gap
+
+The first implementation used `actions/setup-java` with Maven caching enabled. Its cache key was based on the POM content, while GitHub's cache scope followed the branch running the workflow—not necessarily the repository checked out as the test subject.
+
+The TKE caller allows maintainers to dispatch a debug run with a custom `Repo`. Under the initial design, such a run could populate a dependency cache that the official Weekly later restored if the POM and workflow branch matched.
+
+That made the cache writeable by a source outside the official `matrixorigin/matrixone` `main` supply chain. A custom-source dispatch was not a fork PR event with a narrower trust boundary; it was a maintainer-triggered run in the same workflow context.
+
+Review requested changes rather than treating the verified JAR digest as sufficient protection.
+
+## 4. The final cache policy separates official and custom sources
+
+Commit `79b7373a` replaced implicit setup-java caching with explicit restore and save steps.
+
+### Official shared cache
+
+Restore is limited to:
+
+```text
+inputs.Repo == matrixorigin/matrixone
+inputs.Branch == main
+```
+
+The key includes an explicit official identity, operating system, architecture, and the EOS sink POM hash.
+
+Saving is narrower still. It happens only when all of the following hold:
+
+- the event is `schedule`;
+- the source is official `matrixorigin/matrixone` `main`;
+- the profile is `weekly-shadow-1x2`;
+- the official cache restore missed.
+
+A `workflow_dispatch` run never writes the shared official cache under the final policy.
+
+### Custom-source isolation
+
+A custom repository or non-`main` branch skips shared restore and save. Maven instead uses a run/attempt-local repository under `RUNNER_TEMP`:
+
+```text
+eos-m2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+```
+
+This gives debug builds a usable local dependency directory without allowing them to publish dependencies into the official Weekly cache.
+
+The contract suite gained mutation coverage for this distinction. After the fix, it included 21 unit-test methods and 23 `subTest` groups alongside the two workflow shell suites.
+
+## 5. What the live runs prove—and what they do not
+
+The PR record contains two generations of live evidence, and they should not be collapsed into one claim.
+
+### Earlier cold- and warm-cache demonstrations
+
+At revision `22881c36`, all runs used the same MatrixOne SHA and passed the EOS replay with 1,000 deliveries, 250 effects, and two workers.
+
+| Run | Connector producer | EOS regression | What it demonstrated |
+| --- | ---: | ---: | --- |
+| Baseline in-lane build | — | 42m06s | 37m44s of cluster-side build overhead |
+| Cold-cache debug run | 36m13s | 4m36s | Artifact production and consumption without an in-lane build |
+| Warm-cache debug run | 2m21s | 4m13s | Dependency-cache restore and COS artifact transport |
+
+These runs strongly support the off-cluster mechanism. However, they exercised the earlier cache implementation, so the warm-cache result is not proof of the final cache-admission policy.
+
+### Evidence after the cache-security fix
+
+Debug run `48039066566` used official `main` source and showed the final dispatch behavior: official restore ran, official save was skipped, and the EOS regression passed in **4m33s**. Shared-resource health, exact-owner cleanup, and the family gate also passed.
+
+Final-head Linux contracts and Test Control Inventory checks passed. The final cold build was reported at **57m12s against a 60-minute timeout**, leaving little margin.
+
+The first scheduled official cache save and a later scheduled restore were not yet verified at that point. Consequently, the PR does not establish a full Weekly end-to-end speedup or a populated, healthy official-cache lifecycle. It establishes the off-cluster artifact design and the corrected cache isolation contract.
+
+## 6. Operational boundaries
+
+GitHub and COS transports have different retry behavior. COS artifacts are attempt-scoped, consistent with per-attempt EOS namespace ownership. The documented operational guidance for COS is therefore to use a fresh run or **Re-run all jobs**, rather than expecting **Re-run failed jobs** to reuse every producer/consumer path safely.
+
+The generated Test Control files were regenerated after adding `build-eos-connector` to the setup-role declarations. The other four changed contract suites protect the DAG, transport count, absence of Maven steps in the consumer, and gate matrix.
+
+## 7. Retrospective: the engineering lessons
+
+**Remove build work from the resource you are trying to measure.** The EOS case took about two minutes; the old cluster-side build dominated the job.
+
+**A producer failure must not trigger a hidden rebuild.** Requiring the artifact makes performance and provenance explicit.
+
+**Digest verification and dependency provenance are different controls.** The JAR digest secures transport; cache-admission rules protect the inputs that created the JAR.
+
+**Cache keys must include the trust domain.** A POM hash identifies dependency declarations, not the repository or branch authorized to populate an official cache.
+
+**Revalidate after security fixes.** Earlier cold/warm demonstrations were useful, but the final dispatch run was necessary to prove that shared-cache saving had actually been disabled.
+
+In short, PR #2003 improves EOS regression time by moving compilation off-cluster, and its review makes the solution stronger by protecting the dependency supply chain as carefully as the resulting artifact.
+
+## References
+
+- [PR #2003: prebuild and cache the MO EOS sink connector](https://github.com/matrixorigin/mo-nightly-regression/pull/2003)
+- [Issue #1998](https://github.com/matrixorigin/mo-nightly-regression/issues/1998)
+- [Post-review debug run `48039066566`](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/48039066566)
+- [Cache-isolation commit `79b7373`](https://github.com/matrixorigin/mo-nightly-regression/commit/79b7373a44b56fe8e340b27a6ca5832c7aa0691f)
+- [Final PR head `1931659`](https://github.com/matrixorigin/mo-nightly-regression/commit/193165909423646ef16cee2447bcb7d53f7ecfa1)
+- [Merge commit `a983fa2`](https://github.com/matrixorigin/mo-nightly-regression/commit/a983fa21f8a26b55bd09b2ecd79585f0944a9257)

@@ -1,0 +1,144 @@
+---
+slug: "mo-snapshot-mo-br-prebuild-pr-2011"
+title: "Build Once, Restore Everywhere: PR #2011 Retrospective"
+published: "2026-12-09"
+tags:
+  - MatrixOne
+  - CI/CD
+  - Performance
+  - Backup and Restore
+summary: "How mo-nightly-regression PR #2011 replaces 22 in-cluster mo_br builds with one verified off-cluster artifact shared by seven Snapshot Backup Restore jobs."
+---
+
+[PR #2011](https://github.com/matrixorigin/mo-nightly-regression/pull/2011), **“perf(snapshot): prebuild mo_br off-cluster for Snapshot Backup Restore”**, was merged on December 9, 2026. It moves `mo_br` compilation out of seven live-cluster Snapshot Backup Restore jobs and into one off-cluster producer.
+
+Before the change, the workflow contained **22 inline `make build` invocations** while TKE clusters were being held for testing. The PR replaces them with one immutable artifact that each consumer downloads, verifies, installs, and smoke-checks before running backup, restore, or clone commands.
+
+This is a scheduling and evidence-transport change, not a change to `mo_br` itself. The test commands, golden checks, data loads, job ordering, and cleanup behavior remain in place.
+
+## 1. The cost was repeated work during cluster occupancy
+
+Building `mo_br` inside every consumer created two problems:
+
+- the same source was compiled repeatedly across seven jobs;
+- compilation time occupied resources that were supposed to be used for regression testing.
+
+The PR introduces a `build-mo-backup` job on `amd64-mo-guangzhou-medium8`. It needs only the source inputs and runs in parallel with `BUILD MO DOCKER IMAGE`. `SETUP MO TEST ENV` now requires both producers, so a failed `mo_br` build stops the workflow before a live TKE cluster is created.
+
+The new producer:
+
+1. selects `main` or `for-3.0-dev` through the existing `MO_BACKUP_BRANCH` routing;
+2. checks out `matrixorigin/mo-backup` with credentials disabled;
+3. uses Go 1.23.0 with the setup-go dependency cache disabled;
+4. builds `mo_br` once;
+5. runs `mo_br --help` as a smoke check;
+6. uploads the binary with its branch, commit, and SHA-256 identity as job outputs.
+
+The resulting artifact is named `mo-backup-linux-amd64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` and retained for ten days.
+
+## 2. One producer, seven consumers
+
+The seven live-cluster consumers are:
+
+- `SYS RESTORE SYS`;
+- `SYS RESTORE NONSYS TO NONSYS`;
+- `SYS RESTORE NONSYS TO NEWNONSYS`;
+- `NONSYS RESTORE NONSYS`;
+- `RESTORE DROPPED ACCOUNT`;
+- `RESTORE CLUSTER`;
+- `NONSYS CLONE DB AND TABLE TO NONSYS`.
+
+Each downloads the same identified artifact instead of rebuilding. The workflow preserves its schedules, job IDs and ordering, `mo_br` command lines, `--golden-dir` checks, 10Y data loads, `data_branch_100m`, and `clean_up_env`.
+
+The critical-path idea is important: the producer is useful even if its own build takes several minutes, provided it finishes while the Docker image and cluster setup are still in progress. In the reported live run, the off-cluster build finished before the Docker image, adding no observed time to that critical path.
+
+## 3. Artifact identity and fail-closed installation
+
+The new `script/snapshot_mo_backup_artifact.sh` has two modes.
+
+### `prepare`
+
+It validates the run/attempt-scoped artifact name and creates a private staging directory under `RUNNER_TEMP` with `umask 077`. The name check accepts artifacts from an earlier attempt of the same run so **Re-run failed jobs** can reuse a successful producer's output.
+
+### `verify`
+
+Before installation, it checks:
+
+- the built branch matches the selected branch;
+- the source commit is a 40-character SHA;
+- the expected binary digest is a 64-character SHA-256;
+- the staging directory and binary have valid non-symlink file types;
+- the binary is non-empty and its actual SHA-256 matches;
+- the installation path does not already exist and is not symlinked.
+
+It installs `mo_br` with mode `0755` and runs a bounded `mo_br --help` check. A failed smoke check removes the installed target and fails the job before backup or restore SQL begins.
+
+There is no dependency cache in this design. The artifact is the reuse mechanism, and its identity is explicit rather than inferred from a cache key.
+
+## 4. Live evidence: faster consumers, not an all-green workflow
+
+The PR compared run `48039287307` with baseline `47569595533` on the same MatrixOne commit, `0dd7fa78cb`.
+
+The off-cluster producer took **4m31s**, produced a **23.3 MiB** artifact, and finished **5m53s** before the Docker image job. Across all seven consumers:
+
+- no inline `make build` calls remained;
+- combined artifact download and verification took **3m11s**;
+- every `mo_br` backup, restore, and clone step passed;
+- aggregate job duration fell from **2h48m47s to 2h29m23s**, a reported **19m24s (11.5%)** reduction.
+
+The largest reported consumer reduction was `RESTORE DROPPED ACCOUNT`, from 5m00s to 1m29s. Other jobs saved smaller amounts because their actual restore workloads dominated total duration.
+
+These numbers must not be confused with total workflow wall-clock savings or a fully green run. The same three TPCC paths failed in baseline and candidate runs, while the `mo_br` steps in those jobs passed. The comparison supports the prebuild mechanism and the seven-job aggregate; it does not establish that every Snapshot workflow job is now healthy.
+
+## 5. Review boundaries that remained design choices
+
+Review raised three operational concerns that received explanations rather than code changes.
+
+### Ten-day retention versus a longer rerun window
+
+A rerun after artifact expiry could no longer reuse the successful producer. The author's rationale was that this daily regression workflow does not rerun old clusters or candidate images after ten days, and bounded retention avoids storage growth. That is an operational policy, not a guarantee that every late rerun will work.
+
+### Implicit `success()` conditions on artifact steps
+
+The reviewer noted that an earlier unrelated failure could skip artifact installation while later `always()` data loads continued. The author pointed to the existing baseline's step conditions and the fact that cluster/COS configuration failures already invalidate the required environment. Readers should understand that the PR preserves this workflow behavior rather than redesigning it.
+
+### Workspace collisions on reused runners
+
+The strict existing-target guard could reject a binary left by an earlier job on a reused runner. The author documented that `amd64-mo-guangzhou-medium8` is an ephemeral ARC Kubernetes runner pool with fresh workspaces. The guard remains intentionally strict: it does not silently overwrite an unexpected `mo_br`.
+
+These are documented assumptions about retention, workflow gating, and runner infrastructure. They are not conditions proven by the artifact helper alone.
+
+## 6. Offline verification and repository scope
+
+The PR changed 11 files, including the Snapshot workflow, inventory workflow, a 53-line artifact helper, and a 460-line test module. The generated Test Control manifest and views were regenerated after declaring `build-mo-backup`.
+
+The reported combined unit run passed **44/44 tests**, including 23 new Snapshot test methods with six `subTest` groups. Coverage includes:
+
+- producer and consumer workflow contracts;
+- branch, commit, and digest mismatches;
+- symlink and installation-collision rejection;
+- Attempt-2 reuse of Attempt-1 outputs;
+- schedule and branch-routing invariants.
+
+The PR also reported actionlint, ShellCheck, `bash -n`, workflow-safety, and idempotent Test Control generation and validation as passing. These are PR-recorded results; this article does not present them as an independent rerun.
+
+## 7. Retrospective: the engineering lessons
+
+**Move repeated builds away from scarce resources.** The main saving comes from removing compilation during live-cluster occupancy, not from changing the backup workload.
+
+**Build once, but verify at every trust boundary.** Commit, branch, digest, file type, installation collision, and smoke checks make artifact reuse safer than an opaque shared binary.
+
+**Measure the actual critical path.** An off-cluster job can take minutes without extending the workflow if other required producers take longer.
+
+**Do not turn targeted timing evidence into an all-green claim.** The seven consumer jobs improved while unrelated TPCC failures remained.
+
+In short, PR #2011 turns `mo_br` from 22 pieces of in-cluster setup work into one verified input shared by seven tests. Its value is both reduced repetition and a clearer artifact contract.
+
+## References
+
+- [PR #2011: prebuild mo_br off-cluster](https://github.com/matrixorigin/mo-nightly-regression/pull/2011)
+- [Issue #2005](https://github.com/matrixorigin/mo-nightly-regression/issues/2005)
+- [Live candidate run `48039287307`](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/48039287307)
+- [Baseline run `47569595533`](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47569595533)
+- [Final PR head `a2f2e81`](https://github.com/matrixorigin/mo-nightly-regression/commit/a2f2e81b9e1d62659b84d3e0ef3adf12d8280b5d)
+- [Merge commit `1137c13`](https://github.com/matrixorigin/mo-nightly-regression/commit/1137c13d20a76fb21e9dd9552faf0e73dd094801)

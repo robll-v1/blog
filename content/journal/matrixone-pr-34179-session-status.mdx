@@ -1,0 +1,149 @@
+---
+slug: "matrixone-pr-34179-session-status"
+title: "Login Success Should Not Report Stale Session State: PR #34179 Retrospective"
+published: "2026-12-10"
+tags:
+  - MatrixOne
+  - MySQL Protocol
+  - Proxy
+  - Correctness
+summary: "How MatrixOne PR #34179 makes direct and cached-proxy login OK packets reflect initialized autocommit and sql_mode state without accidentally opening a transaction."
+---
+
+[PR #34179](https://github.com/matrixorigin/matrixone/pull/34179), **“fix(frontend,proxy): propagate session status flags in auth and cached login OK”**, was merged into `main` on December 10, 2026. It fixes two ways a successful MySQL login could report session state that did not match the session that actually received the connection.
+
+The first path is a direct CN login: the final authentication OK packet hardcoded server status `0`. The second is Proxy `conn-cache`: a cached backend could replay the OK payload from its original login even after account-level `autocommit` or `sql_mode` defaults had changed.
+
+Clients that inspect initial wire flags—PHP `mysqlnd`, protocol inspectors, and framework code—could therefore observe missing `SERVER_STATUS_AUTOCOMMIT` or `SERVER_STATUS_NO_BACKSLASH_ESCAPES`, or receive stale values after a cached connection was reused.
+
+The fix is not just a change to two packet-writing calls. It connects session initialization, transaction-state handling, cached-backend reauthentication, packet validation, and database selection so the reported flags and the real session remain aligned.
+
+## 1. The wire contract at login
+
+Two MySQL status bits are central to this PR:
+
+- `SERVER_STATUS_AUTOCOMMIT` (`0x0002`) indicates whether autocommit is enabled;
+- `SERVER_STATUS_NO_BACKSLASH_ESCAPES` (`0x0200`) reflects the corresponding `sql_mode`.
+
+A third bit, `SERVER_STATUS_IN_TRANS` (`0x0001`), must remain clear immediately after login. Fixing the first two by performing session setup in a way that opens a transaction would create another protocol bug.
+
+Before the PR, these cases diverged:
+
+| Path | What the client could receive | Why it was wrong |
+| --- | --- | --- |
+| Direct CN authentication | Hardcoded status `0` in the final login OK | It ignored initialized session defaults |
+| Proxy cache hit | The OK payload saved during the backend's original login | Account defaults could have changed since that login |
+
+A cached connection is not just a socket. It carries session state, and its first packet to a new client is part of that state's public contract.
+
+## 2. Initialize runtime state from the same defaults as `@@session`
+
+A fresh session clones global and account-specific system variables. Before the fix, the values visible through `@@session` and the runtime state in `TxnHandler` were not initialized consistently for autocommit.
+
+`Session.initSystemVariablesFromGlobal` now derives the initial autocommit value from that same cloned snapshot, falling back to the registered system-variable default when no account override exists. It validates the value as a boolean and passes it to `TxnHandler.initAutocommit` before the session can start a client transaction.
+
+For autocommit off, initialization clears `SERVER_STATUS_AUTOCOMMIT` and establishes `OPTION_NOT_AUTOCOMMIT`. Enabling autocommit uses the existing synchronized setter. This keeps the wire status, transaction options, and visible session variable on one initialization path.
+
+The PR also preserves the existing runtime handling for `time_zone`, which has additional `Session` state beyond its variable value. The general principle is that cloning variables is not enough when a variable has a runtime owner elsewhere in the session.
+
+## 3. Direct CN login: write the real status
+
+At the end of `Authenticate`, the direct CN path now requires both a session and a transaction handler. Instead of:
+
+```text
+sendOKPacket(... responseStatus(0) ...)
+```
+
+it calls `WriteOK` with:
+
+```text
+txnHandler.GetServerStatus()
+```
+
+That status reflects initialized autocommit and overlays the SQL-mode-derived `NO_BACKSLASH_ESCAPES` bit while keeping `IN_TRANS` clear for the new login.
+
+Small protocol tests also cover missing session state explicitly. An uninitialized protocol object now returns an error instead of risking a nil-state failure during authentication.
+
+## 4. Cached Proxy login: generate a fresh OK instead of replaying history
+
+The cached-proxy path is more involved. Reusing a backend requires refreshing its authentication and session identity without performing a new network handshake with the CN.
+
+The final flow is:
+
+1. Pop the cached backend under the requested identity.
+2. Refresh its authentication state and session defaults through `RefreshSessionAuth`.
+3. Execute the internal `SET CONNECTION ID` statement.
+4. Require a single, validated OK response from that statement.
+5. Save that response as the login response for the new client.
+6. Reframe it with the sequence number expected by the client's handshake or auth-switch sequence.
+7. Publish the cached connection only after all protocol checks pass.
+
+The important distinction is that the OK comes from the **current reauthenticated session**, not from the backend's original login.
+
+The code tracks whether CN reauthentication actually occurred. Legacy or standalone cache paths that only reset the backend still issue the legacy `USE <db>` when needed. A CN-reauthenticated connection does not blindly repeat that statement because CN has already applied the requested database.
+
+## 5. Fail closed on malformed control responses
+
+An internal statement used as a protocol primitive needs stricter validation than an ordinary query.
+
+`internalStmt` now has a `singleResponse` mode for this exchange. The cache validates that the returned packet is an OK with the expected sequence number, a valid login-OK-shaped payload, and no invalid initial transaction or multi-result state. Unexpected ERR, EOF, wrong-sequence, malformed, or trailing buffered responses cause the backend to be evicted and closed rather than handed to a client.
+
+The `HasBufferedReadData` check matters because a control exchange is safe only if no unread protocol bytes remain. Trailing data could otherwise be interpreted later as part of another client's traffic.
+
+The Proxy tests cover plaintext, TLS, and auth-switch handshakes, whose client-visible sequence numbers differ. They also exercise the in-memory protocol wrapper to ensure the reauthentication state and response forwarding survive that abstraction boundary.
+
+## 6. Do not create a transaction while fixing status flags
+
+The `autocommit=0` case exposes a subtle regression risk. Internal setup statements can start a client transaction, which would set `SERVER_STATUS_IN_TRANS` before the user has issued any SQL.
+
+The PR makes `SET CONNECTION ID` skip opening a client transaction in CN. As a result, the fresh login OK and an immediate pre-SQL `COM_PING` can both report the inherited autocommit and SQL-mode flags with `IN_TRANS` still clear.
+
+This is why the runtime verification includes `COM_PING` before any user SQL. Checking only the login packet would not prove that the internal repair left the transaction state correct.
+
+## 7. Database selection is part of the same login boundary
+
+The change also unifies case-insensitive normalization of system database names such as `INFORMATION_SCHEMA` and `MySQL` across fresh login, `RefreshSessionAuth`, `COM_CHANGE_USER`, and `USE`.
+
+For external-bootstrap special-user login, database selection is validated in a background transaction. A missing database and a storage lookup failure are not collapsed into the same outcome; non-missing storage errors remain retryable.
+
+These changes prevent the repaired cached-login flow from bypassing database-selection checks or producing a different result merely because a system database name used different capitalization.
+
+## 8. Verification and review evidence
+
+The PR changed **13 files with 884 additions and 82 deletions**. Its verification record includes both package tests and live wire-level checks.
+
+The author reported:
+
+- `pkg/proxy`: **355 top-level tests and 307 subtests**, with no failures or skips;
+- `pkg/frontend`: **3,212 top-level tests and 6,330 subtests**, with no failures and one pre-existing skip;
+- owning-package race tests, `go vet`, formatting, and diff checks;
+- a standalone `mo-service` PHP/mysqlnd check in which `PROTO-R06` moved from failure to pass and all 13 surrounding protocol cases passed;
+- a real Proxy + CN cached-connection receipt showing `0x0812` under the initial defaults, `0x0a10` after disabling autocommit and enabling `NO_BACKSLASH_ESCAPES`, and `0x0812` again after restoring defaults.
+
+In the cached-path receipt, cache-hit metrics, reuse of the backend socket, and an unchanged backend handshake count distinguished reuse from a fresh login. The cached login after the defaults change matched a fresh direct-CN control. A pre-SQL `COM_PING` also showed `IN_TRANS=0`; the bit appeared only after a subsequent `SELECT`.
+
+Review initially requested changes because standalone and stubbed-backend evidence did not prove the **real cached Proxy path**. Approval followed the focused real Proxy + CN receipt. The reviewer explicitly treated it as author-run evidence and did not independently repeat the runtime probe or settled review. The review also cited a passing Required CI run for the reviewed revision.
+
+Those distinctions matter. The focused runtime receipt was recorded at `3965c2a`; the final PR head was `3ab6c6d`. The historical CI link and final head should not be relabeled as a newly reproduced full-suite result.
+
+## 9. Retrospective: the engineering lessons
+
+**A cached connection must refresh its public session contract.** Reusing a healthy socket is insufficient when account defaults and wire-visible state can change.
+
+**Initialization must update every runtime owner.** A system variable visible through `@@session` is not necessarily the only representation of that setting.
+
+**Protocol repairs need protocol-boundary evidence.** Unit fixtures are valuable, but the decisive test here was a real client passing through a real Proxy to a real CN with a confirmed cache hit.
+
+**Internal setup must not leak transaction state.** The pre-SQL `COM_PING` check is as important as the login OK because it detects an otherwise easy-to-miss side effect.
+
+**Control responses deserve fail-closed framing checks.** Sequence, payload shape, trailing bytes, and connection eviction are part of safe reuse, not optional hardening.
+
+In short, PR #34179 makes login success truthful. The client receives the status of the session it actually inherited, whether the connection came directly from CN or from Proxy's cache.
+
+## References
+
+- [PR #34179: propagate session status flags in auth and cached login OK](https://github.com/matrixorigin/matrixone/pull/34179)
+- [Issue #34150](https://github.com/matrixorigin/matrixone/issues/34150)
+- [Real Proxy + CN verification receipt](https://github.com/matrixorigin/matrixone/pull/34179#issuecomment-7580168211)
+- [Final PR head commit `3ab6c6d`](https://github.com/matrixorigin/matrixone/commit/3ab6c6ddb4e876c407da245e882d1214aa27b81d)
+- [Merge commit `15fb9ff`](https://github.com/matrixorigin/matrixone/commit/15fb9ff1856f6d99eb9c48e76d16d438c2fd9a48)

@@ -1,0 +1,217 @@
+---
+slug: "mo-bigdata-1y-hive-assets-pr-2013"
+title: "When a Missing Test Still Reports Success: PR #2013 Retrospective"
+published: "2026-12-10"
+tags:
+  - MatrixOne
+  - CI/CD
+  - Test Reliability
+  - Hive
+summary: "How mo-nightly-regression PR #2013 restores consolidated Hive partition coverage and turns missing, empty, or symlinked Query 1Y assets into pre-execution failures instead of green jobs."
+---
+
+[PR #2013](https://github.com/matrixorigin/mo-nightly-regression/pull/2013), **“fix(bigdata): fail closed on missing 1Y Hive assets and restore consolidated SQL (#2007)”**, was merged on December 10, 2026. It changes the nightly-regression harness rather than MatrixOne's Hive implementation.
+
+The PR addresses a particularly dangerous CI failure mode: a job can be green precisely because an asset revision or test reference is wrong. In the observed `Query 1Y / 16 Hive Partition` runs, four of the five declared SQL files no longer existed. The runner logged an error for each missing file, executed no SQL for them, and still allowed the job to report `success`.
+
+The fix restores the intended Hive workload, but its broader contribution is a fail-closed contract for test assets. It validates the complete execution set before running SQL, handles directory-based cases with the same discovery rules as the executor, and freezes the assets revision used by validation and execution.
+
+> **Evidence boundary:** the PR delivers and offline-tests the repaired harness. Its own acceptance checklist leaves live `main` and `4.2-dev` Hive verification unchecked. The merge is therefore not, by itself, evidence that the restored 36-statement workload subsequently passed in both live environments.
+
+## 1. What went wrong
+
+The matrix entry for `16 Hive Partition` originally named five SQL files:
+
+```text
+24_external_hive_parquet_issues.sql
+26_external_hive_partition_scan.sql
+27_external_hive_partition_pruning.sql
+28_external_hive_partition_filepath.sql
+29_external_hive_partition_agg_join.sql
+```
+
+On September 9, 2026, the `big_data` assets branch consolidated the last four files into:
+
+```text
+04_QUERIES/26_external_hive_partition_2000_large.sql
+```
+
+The consolidation preserved 36 statements with golden results:
+
+| Coverage | Statements |
+| --- | ---: |
+| `HIVE_SCAN` | 6 |
+| `HIVE_PRUNE` | 12 |
+| `HIVE_FILEPATH` | 8 |
+| `HIVE_AGG` | 10 |
+| **Total** | **36** |
+
+The assets changed, but the Query 1Y matrix did not. It continued to request the four removed filenames.
+
+The accompanying investigation, [issue #2007](https://github.com/matrixorigin/mo-nightly-regression/issues/2007), documented three scheduled runs across `main` and `4.2-dev`. In each one:
+
+- the `16 Hive Partition` job concluded `success`;
+- the test step took about seven seconds;
+- `24_external_hive_parquet_issues.sql` executed;
+- each of the four missing files produced `case path not exists`;
+- no Hive partition SQL ran for those missing entries.
+
+The overall workflows failed for other reasons, but that does not make the individual green result meaningful. The matrix entry had lost the coverage its name claimed to provide.
+
+## 2. Why the runner returned green
+
+The old shell runner tried two locations for a requested SQL file: the case root and `04_QUERIES`. If neither contained the file, it still invoked `run.py` with the nonexistent path.
+
+The executor's `getcasefile()` then logged the missing path and returned an empty file list. With no SQL to execute, `run.py` exited zero. The shell step depended on that exit status, so a missing asset became a successful no-op.
+
+This explains why simply updating the matrix would not have been enough. A corrected entry would restore today's coverage, but the next rename or deletion could recreate the same false green. The PR therefore changes both the reference and the runner's failure semantics.
+
+## 3. Restore the real Hive workload
+
+The matrix now declares:
+
+```text
+24_external_hive_parquet_issues.sql,
+26_external_hive_partition_2000_large.sql
+```
+
+The existing matrix-entry name and timeout remain unchanged. The consolidated file supplies the scan, pruning, filepath, and aggregate/join coverage that the four stale names used to represent.
+
+A focused matrix-selection regression also pins the entry's order and consolidated filename. That matters because the runner executes declared files sequentially and the Hive workload requires both the Parquet issue case and the consolidated partition case.
+
+## 4. Fail closed before executing any SQL
+
+The expanded `script/run_big_data_query_1y.sh` builds and validates the requested path set before entering the SQL execution loop.
+
+For every declared SQL file, it requires a path that is:
+
+- a regular file;
+- readable;
+- non-empty;
+- not a symbolic link.
+
+For `16 Hive Partition`, it applies the same requirements to the corresponding golden `.result` file. Hive results must be compared, so a valid SQL file without its golden output is not a complete test asset.
+
+Invalid input produces an explicit GitHub Actions `::error::` containing the offending path and exits non-zero **before any SQL in that case runs**. This “validate the whole case first” rule prevents a partial success in which an early valid file executes and a later file is silently skipped.
+
+The new checks deliberately preserve existing behavior for cases with different contracts:
+
+- non-Hive execution-only SQL does not suddenly require a golden file;
+- custom-driver cases can still run without ordinary SQL files;
+- `main`-only cases remain intentionally skipped on `4.2-dev`;
+- `07_WINDOW` remains an intentional skip when window support is disabled;
+- a real SQL execution error is still propagated after the report-upload step.
+
+That distinction is important: fail-closed asset validation must not turn a documented skip into a failure or bypass existing reporting behavior.
+
+## 5. Directory cases need the same rigor
+
+The first implementation focused on explicit `.sql` entries. Review then showed that a directory case such as `07_WINDOW` could still produce a false green when window support was enabled but the directory was missing or empty.
+
+A follow-up required an enabled directory case to contain at least one valid SQL file. The next review found a subtler problem: checking only for the **first** valid file did not validate the set that the executor would later discover.
+
+For example, a directory could contain:
+
+```text
+01_ok.sql       # valid
+02_empty.sql    # empty
+03_alias.sql    # symlink to valid SQL
+```
+
+If preflight stopped at `01_ok.sql`, the executor could still discover the empty file and the alias. The empty file would not be rejected, and the alias could execute the same SQL twice.
+
+The final implementation instead mirrors the executor's two-level discovery scope—the directory itself and its immediate subdirectories, including hidden entries—and validates every candidate before invoking `run.py`. It rejects:
+
+- empty, unreadable, non-regular, or symlinked SQL files;
+- unreadable or symlinked subdirectories;
+- directories with no valid SQL in the supported discovery scope.
+
+SQL nested deeper than the executor's discovery scope does not make an otherwise empty case valid. When window support is disabled, the existing intentional skip remains unchanged.
+
+This review progression is the robust part of the PR: the contract evolved from “one named file exists” to “the complete set that can be executed is valid.”
+
+## 6. Freeze the assets used by validation and execution
+
+A preflight check against one assets revision is insufficient if the jobs later execute against another. The `big_data` branch can move between resolution, validation, and downstream checkout.
+
+The workflow now resolves `assets_ref` once in the regression-resolution job:
+
+1. reject unsafe or invalid ref syntax;
+2. fetch the requested ref;
+3. resolve `FETCH_HEAD` to a 40-character commit SHA;
+4. publish that SHA as the job's `assets_sha` output.
+
+For Query 1Y, the workflow checks out that exact commit into `nightly-assets` and runs `test_matrix_sql_exists_in_pinned_nightly_assets` against it before image build or cluster creation. Downstream asset checkouts then use the same resolved SHA instead of reevaluating the floating branch name. Existing special scopes that intentionally use the workflow's own `github.sha` retain that behavior.
+
+This closes two gaps at once:
+
+- the matrix is checked against real assets rather than only against test fixtures;
+- validation and execution refer to the same immutable revision.
+
+The asset contract test is also registered in `big-data-harness-contract.yml`, making it part of the recurring harness checks rather than an undocumented manual command.
+
+## 7. What the reviews caught
+
+The PR contains four commits, and their sequence explains the final design.
+
+### `c28f7fc` — repair the matrix and reject missing files
+
+The initial change replaced the stale Hive filenames, added SQL and Hive-golden validation, introduced runner tests, and documented the offline evidence. It addressed the original false green but did not fully cover directory-based cases.
+
+### `0ab4fce` — preflight directory cases
+
+The second change validated directory existence and required at least one usable SQL file when the directory case was enabled. It added regressions for missing and empty `07_WINDOW` directories while preserving unsupported-window skips.
+
+### `28e10d5` — validate every discovered candidate
+
+The third change removed the early exit after finding one valid file. It aligned preflight with the executor's two-level discovery and added mixed-validity tests for empty files, symlinks, unreadable files, non-regular entries, hidden files, and symlinked subdirectories.
+
+### `406f8be` — freeze and validate the actual assets SHA
+
+The final change pinned the resolved assets revision and ran the matrix contract against that checkout before expensive environment setup. Final review approved the result after these false-green paths had been addressed.
+
+The practical lesson is that a preflight check must model the executor's real discovery behavior. Checking a narrower set creates a reassuring but incomplete gate; checking a broader set can reject files that would never run.
+
+## 8. Verification and remaining evidence
+
+The PR changed six files with **672 additions and 11 deletions**. The largest addition is the new runner test module; the functional matrix correction itself is only one line.
+
+The PR record contains several test snapshots from successive revisions:
+
+- The initial revision reported **25/25** focused unit tests passing, **843 passed with four fixture skips** across the broader Big Data and workflow suites, plus Insert 1Y, assigned-scale/GC, cleanup, shell, and test-control checks.
+- The directory-preflight revision reported **29 passing tests and one environment-dependent skip**, plus `bash -n`, ShellCheck, and diff checks.
+- The complete-directory-validation revision reported **36 passing tests and one environment-dependent skip**, plus the same shell and diff checks.
+
+These are author-reported results at different commits, not a claim that one final command produced all of those totals. The pinned-assets test requires `BIGDATA_NIGHTLY_ASSETS_ROOT`; without that environment it is an explicit fixture skip rather than proof that the real asset revision was inspected.
+
+The live acceptance criteria are the remaining boundary. A complete rollout needs evidence that, on both `main` and `4.2-dev`, the Hive job:
+
+1. executes the Parquet issue SQL and all 36 consolidated partition statements;
+2. performs golden comparison;
+3. emits no `case path not exists` for the declared files;
+4. takes longer than the misleading roughly seven-second empty-run baseline;
+5. reports a genuine failure if the restored statements expose a product or asset problem.
+
+That is why the PR used `Refs #2007` in its description rather than treating the harness merge as proof of live success.
+
+## 9. Retrospective: the engineering lessons
+
+**A missing test is not a passing test.** A green status must represent executed and checked work, not an empty execution list.
+
+**Repair stale references and failure semantics together.** Updating only the matrix would have restored one workload while leaving the same false-green mechanism available to the next asset rename.
+
+**Validate the complete execution set.** One valid file must not mask an invalid sibling, and a green partial run must not masquerade as complete coverage.
+
+**Match the executor's discovery contract.** Directory depth, hidden entries, symlinks, and intentional skips are part of correctness, not incidental shell details.
+
+**Pin what you validate.** Resolving `assets_ref` to an immutable SHA prevents time-of-check/time-of-use drift between preflight and execution.
+
+In short, PR #2013 improves more than Hive coverage. It makes the Query 1Y harness more honest: incomplete assets become visible failures, while the cases that are intentionally skipped or executed without golden files keep their documented behavior.
+
+## References
+
+- [PR #2013: fail closed on missing 1Y Hive assets](https://github.com/matrixorigin/mo-nightly-regression/pull/2013)
+- [Issue #2007: observed false-green runs and acceptance criteria](https://github.com/matrixorigin/mo-nightly-regression/issues/2007)
+- [Final PR head commit `406f8be`](https://github.com/matrixorigin/mo-nightly-regression/commit/406f8bea7ba7ebc0b11666b106d55c39d1810b80)
+- [Merge commit `496c587`](https://github.com/matrixorigin/mo-nightly-regression/commit/496c587731285eba5ca309953a341b99ce5f52a7)
+- [Asset consolidation commit `8118bb5`](https://github.com/matrixorigin/mo-nightly-regression/commit/8118bb5d515a09297a917560047ffa34969affdc)

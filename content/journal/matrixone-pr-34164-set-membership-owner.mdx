@@ -1,0 +1,146 @@
+---
+slug: "matrixone-pr-34164-set-membership-owner"
+title: "One Set Operation Needs One Membership Owner: PR #34164 Retrospective"
+published: "2026-12-09"
+tags:
+  - MatrixOne
+  - Distributed SQL
+  - Query Execution
+  - Correctness
+summary: "How MatrixOne PR #34164 fixes duplicated EXCEPT and INTERSECT results on 4.2-dev by gathering both operands into one membership owner without serializing upstream work."
+---
+
+[PR #34164](https://github.com/matrixorigin/matrixone/pull/34164), **“[4.2-dev] fix(sql): use single owner for set membership”**, was merged into `4.2-dev` on December 9, 2026. It fixes a distributed-execution bug in `MINUS` (`EXCEPT`), `INTERSECT`, and `INTERSECT ALL`.
+
+The failure is easy to miss in a single-CN test. When the compiler created several membership scopes, every scope received both complete operands and built its own hash table. Each scope then emitted the same surviving rows. Distinct set results were duplicated, and `INTERSECT ALL` multiplicity was multiplied by the worker count.
+
+The fix establishes one membership owner while leaving upstream scans and aggregates parallel. That preserves the set operation's semantics without unnecessarily serializing the whole plan.
+
+## 1. Why broadcasting and private hash tables do not compose
+
+Consider the small `INTERSECT ALL` example used by the regression:
+
+```text
+left:  7, 7, 7
+right: 7, 7
+```
+
+The correct result contains two rows because multiset intersection takes the minimum multiplicity on the two sides:
+
+```text
+7
+7
+```
+
+Now imagine two independent membership workers. If both receive the complete left and right inputs, each computes the same two-row result. Their combined output contains four rows.
+
+The same ownership error affects the other operators:
+
+| Operator | Effect of multiple independent owners |
+| --- | --- |
+| `EXCEPT` / `MINUS` | Surviving distinct rows can be emitted more than once |
+| `INTERSECT` | Matching distinct rows can be duplicated |
+| `INTERSECT ALL` | Correct multiplicity is multiplied by the number of owners |
+
+This is not a race in hash-table access. Each hash table is internally consistent; the plan has assigned semantic ownership of one global set operation to several independent operators.
+
+## 2. The compiler topology that caused it
+
+On `4.2-dev`, the non-single-scope branch of `Compile.compileMinusAndIntersect` allocated workers based on `Stats.Dop`. It then constructed dispatch paths that sent both operands to those workers.
+
+A simplified view of the problematic graph is:
+
+```text
+left  ──> broadcast ──> membership worker 1 ─┐
+right ──> broadcast ──> membership worker 1  │
+                                             ├──> duplicated global result
+left  ──> broadcast ──> membership worker 2  │
+right ──> broadcast ──> membership worker 2 ─┘
+```
+
+There was no shared set-key partitioning that could make each worker responsible for a disjoint subset. Every worker saw every key, so their results could not be concatenated as though they represented disjoint work.
+
+Special-type key handling and shuffle flags made the topology more complicated, but they did not supply the missing global ownership contract.
+
+## 3. The fix: gather only the membership stage
+
+The new topology keeps the input pipelines but gives them one destination:
+
+```text
+parallel left scopes  ──> merge ──> broadcast to one owner ─┐
+                                                           ├──> one membership scope
+parallel right scopes ──> merge ──> broadcast to one owner ─┘
+```
+
+`compileMinusAndIntersect` now creates a single-worker stage with `mcpu=1` and calls `gatherSetMembershipInputs`. The helper merges each input's existing scopes, constructs a broadcast dispatch to the owner, marks the feeder as complete, and attaches both feeders as predecessor scopes.
+
+Only the operation that requires global set state is serialized. Upstream scans, filtering, and aggregation can still run in parallel before their results reach the merge scopes.
+
+The existing `hashKey` argument is retained, preserving the canonical-key projection and trimming work introduced by #33969. The fix therefore does not replace one correctness problem with another for special-type keys.
+
+## 4. A small dispatch refactor with a specific purpose
+
+`constructDispatch` now separates the non-shuffle path into `constructBroadcastDispatch`. The shuffle behavior remains in the existing function, and the broadcast helper retains the previous local versus remote behavior:
+
+- remote targets use send-to-all semantics;
+- local-only targets use the existing local broadcast behavior.
+
+This extraction lets the membership compiler request broadcast-to-one-owner explicitly without duplicating dispatch logic or changing unrelated shuffle callers.
+
+The new helper also corrects analyze-control wiring. The old topology called `leftDispatch.SetAnalyzeControl` twice; the new loop calls `SetAnalyzeControl` on each input's actual sender. Both operands now receive the intended instrumentation.
+
+## 5. Tests cover graph shape and SQL semantics
+
+The PR adds two complementary test layers.
+
+### Compiler graph tests
+
+`pkg/sql/compile/set_membership_test.go` checks that the constructed pipeline has exactly one membership owner across symmetric and asymmetric inputs, synthetic shuffle configurations, canonical-key cases, and the existing single-scope path.
+
+These tests are important because SQL output alone cannot show whether an unwanted parallel topology remains possible in a plan variant. They also include explicit memory-pool registration checks to catch ownership or cleanup mistakes in the newly constructed scopes.
+
+The author reported running this suite with `-race -count=10`: ten passes, eight subtests per run, and no memory-pool registration delta.
+
+### Embedded two-CN SQL regression
+
+`pkg/tests/issues/isolated/setmembership` starts a real embedded two-CN cluster and verifies that both CNs are working and that peer scan routing actually occurs. That setup avoids reducing the regression to a local-only plan.
+
+The SQL scenarios cover:
+
+- `EXCEPT` with scan and aggregate inputs;
+- `INTERSECT`;
+- `INTERSECT ALL`, including the three-versus-two multiplicity example;
+- NULL keys;
+- an empty right-hand input;
+- prepared-statement re-execution in AP and TP modes.
+
+The reported before-fix control produced two `EXCEPT` rows, two `INTERSECT` rows, and four `INTERSECT ALL` rows where one, one, and two were expected. After the fix, the author reported nine of nine scenarios passing in both normal and race-enabled runs, along with the full compile suite and affected operator/pipeline packages.
+
+These are PR-recorded validation results; this article does not present them as an independent rerun.
+
+## 6. Scope and evidence boundaries
+
+The change is deliberately targeted at `4.2-dev`. The PR notes that `main` already enforces single-owner broadcast set membership through earlier work including #27544, #29543, and #29646. This is therefore a branch-specific correction rather than a claim that every current MatrixOne branch had the same defect.
+
+A pre-existing `4.2-dev` codec limitation for shipping a remote-only two-child set operator to a peer was reproduced on the base revision as well. It remains a separate follow-up; this PR does not claim to repair that path.
+
+There is also a CI boundary: the recorded final required-CI state was not green, while the review approval was explicitly technical and supported by focused local evidence. The merge should not be described as proof of a fully green final CI run.
+
+## 7. Retrospective: the engineering lessons
+
+**Parallelism requires a semantic partitioning contract.** Multiple workers are safe only when each owns a disjoint portion of the result or participates in a defined reduction. Broadcasting complete inputs to private set operators provides neither.
+
+**Preserve parallelism where it is valid.** The fix serializes only global membership, not the upstream scans and aggregates.
+
+**Test the graph as well as the result.** Cardinality tests demonstrate the bug; graph tests prevent related plan shapes from silently recreating it.
+
+**Use adversarial small data.** Three copies of `7` on the left and two on the right expose the ownership error more clearly than a large opaque dataset.
+
+In short, PR #34164 makes distributed set membership agree with the mathematical operation it implements: one global set decision, one owner, with parallel input preparation intact.
+
+## References
+
+- [PR #34164: use single owner for set membership](https://github.com/matrixorigin/matrixone/pull/34164)
+- [Issue #34097](https://github.com/matrixorigin/matrixone/issues/34097)
+- [PR head commit `6f9ca7a`](https://github.com/matrixorigin/matrixone/commit/6f9ca7af83f4eff5e4e40800003fcb2ca7ecebff)
+- [Merge commit `fe32e2c`](https://github.com/matrixorigin/matrixone/commit/fe32e2c38b0c5f0be0e3fa9c1847b2f719a59418)

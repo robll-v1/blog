@@ -1,0 +1,167 @@
+---
+slug: "matrixone-pr-34181-deterministic-ivf-post"
+title: "Determinism Must Survive Every Top-K Cutoff: PR #34181 Retrospective"
+published: "2026-12-10"
+tags:
+  - MatrixOne
+  - Vector Index
+  - IVFFlat
+  - Distributed SQL
+summary: "How MatrixOne PR #34181 replaces arrival-order-dependent IVFFlat POST results with a consistent raw-distance and physical-PK order across every bounded ranking stage."
+---
+
+[PR #34181](https://github.com/matrixorigin/matrixone/pull/34181), **“[4.2-dev] fix(ivfflat): make POST ranking deterministic”**, was merged into `4.2-dev` on December 10, 2026. It addresses multi-CN IVFFlat `POST` queries that could return different candidate sets across identical runs when tied scores crossed a bounded cutoff.
+
+The bug was not simply that final rows arrived in a different order. Different runs could retain different row identities. A `UNION ALL` over two identical branches could therefore expose divergent candidates even though the SQL and data were unchanged.
+
+The root cause was score-only ordering at several independent Top-K stages. Whenever distances tied, arrival order and worker scheduling could decide which rows survived. The fix applies a consistent ascending **`(raw distance, physical source primary key)`** order at every bounded POST cutoff, from centroid probing and storage reads through per-CN ranking, coordinator merge, and the final post-join limit.
+
+> **Scope boundary:** this is a CPU-path fix for `4.2-dev`. GPU centroid ordering, cold-cache behavior, and an isolated replay of the original 715,679-row ANLI TKE workload remain separate verification work.
+
+## 1. Why sorting only the final result is insufficient
+
+A final `ORDER BY score, pk` can make output look deterministic only if the required rows reached that final operator.
+
+Consider a cutoff at `K=200` with 260 rows sharing the best score. A score-only heap or Top operator must choose 200 winners from the tie. If blocks arrive in a different order, a different subset can win. Sorting those 200 rows afterward cannot recover the 60 rows that were already discarded.
+
+A deterministic ranking contract therefore has to answer two questions consistently at every truncation:
+
+1. Which rows survive the cutoff?
+2. In what order are those survivors emitted?
+
+The PR's answer is a total order based on the raw distance and the physical source PK. The PK supplies the stable identity that a distance score alone cannot.
+
+## 2. The ranking pipeline had several independent cutoffs
+
+The change spans 36 files because POST ranking is not one operator. It is a pipeline with multiple bounded decisions:
+
+```text
+centroid selection
+        ↓
+storage Top-K candidate admission
+        ↓
+per-CN candidate Top
+        ↓
+coordinator MergeTop
+        ↓
+post-join final Top / LIMIT
+```
+
+Before the fix, these stages could each compare only distance. Even if one stage were made deterministic, another bounded stage could still discard a different tied candidate.
+
+The PR deliberately threads the same ordering tuple through the complete path instead of patching only the most visible final sort.
+
+## 3. Raw scores and physical keys are both necessary
+
+Two details make the ordering more subtle than adding a primary-key column to an existing sort.
+
+### Preserve the raw ranking score
+
+The score projected into SQL is not always a faithful representation of the underlying distance used for ranking. Projection or precision handling can collapse distinct raw distances into the same visible value.
+
+The planner and table-function path therefore carry a separate `__mo_ivf_raw_score` when required. The raw score remains available to ranking operators even when the user-visible score has different semantics or precision.
+
+The bounded `searchExact` path intentionally does not accept this new bounded-round PK contract blindly. It fails closed if raw-rank scores are passed inappropriately and retains its existing distance bounds and sort behavior.
+
+### Compare the physical source identity
+
+The tie-breaker is the source table's physical primary key, not an arbitrary row position or arrival sequence. That includes:
+
+- binary comparison for `VARCHAR` keys;
+- physical floating-point ordering where keys contain floats;
+- the complete identity encoded in composite `__mo_cpkey_col` keys.
+
+These comparison rules matter because “PK ascending” must mean the same thing in storage, in a CN worker, and at the coordinator. Different collation or composite-key interpretations would reintroduce disagreement between stages.
+
+## 4. Deterministic centroid probing on the CPU path
+
+The same problem exists before row-level candidate ranking. If several centroids have equal distance to the probe vector, a bounded probe count can select different centroid IDs on different runs.
+
+The CPU brute-force centroid path now breaks equal-distance ties by ascending `centroid_id`. IVFFlat search requests this deterministic centroid order and filters invalid negative IDs from cursor results.
+
+NaN centroid scores are skipped consistently for `K=1`, `K>1`, and cursor exhaustion. This prevents an invalid score from acquiring different semantics depending on which bounded search helper is used.
+
+The CUDA/GPU implementation is not changed by this PR. Go compilation with the GPU tag was checked up to native CUDA link symbols, but that is not evidence of CUDA-verified deterministic behavior.
+
+## 5. Storage Top-K now owns a bounded typed heap
+
+The storage reader is where correctness and performance most visibly interact.
+
+The reader now admits candidates by `(vec_dist ASC, source_pk ASC)` using a reader-owned, bounded `K`-slot typed heap. It lazily loads the PK key only when comparison requires it and retains the existing pinned vector reads and late-materialization design.
+
+Related implementation details include:
+
+- pruning output-coordinate columns on appendable reads;
+- skipping payload I/O for an empty selection;
+- cleaning up rank state on end, rebind, close, and error paths;
+- folding generated `vecf32_from_base64` and `vecf64_from_base64` probe expressions on a copy rather than mutating live expressions.
+
+That last point is easy to overlook. Constant folding is safe here only if optimization for the reader does not alter a shared plan expression that another operator still needs.
+
+When storage pushdown is unavailable, the SQL built for a search round still includes the physical entries PK for deterministic ordering. The fallback therefore does not silently revert to score-only truncation.
+
+## 6. Carry one order through CN merge and final ranking
+
+The planner marks ordinary bounded POST plans so the nested SQL, per-CN `Top`, coordinator `MergeTop`, and final result limit use the same tuple.
+
+The table-function executor emits the raw score alongside keys and distances when the plan requests it. The sorting and comparison layers then apply the appropriate physical comparison for scalar and composite keys. Merge-order, merge-top, and final post-join operators receive the same ordering contract rather than reconstructing a different key downstream.
+
+Five exact-compared `EXPLAIN` fixtures were regenerated to reflect the new `(score ASC, pkid ASC)` sort key and TVF `Index Reader Param`. This is an intentional plan-shape change, not an unexplained snapshot update.
+
+## 7. The adversarial performance cost is real
+
+Determinism is not free in every input shape. The PR includes an unusually useful negative performance result rather than reporting only neutral or positive medians.
+
+On the author's local Apple M2 Pro setup, end-to-end matched-result POST SQL medians were close between base and patched code:
+
+- distinct scores: `2.362 ms → 2.342 ms` (about 0.88% faster);
+- a 260-row best-score tie plateau: `1.916 ms → 1.933 ms` (about 0.88% slower).
+
+The persisted block-reader microbenchmark showed a larger distinction:
+
+| Workload | Base | Patched | Change |
+| --- | ---: | ---: | ---: |
+| Distinct scores | 520,330 ns/op | 538,431 ns/op | +3.48% |
+| 100%-tied, descending-PK blocks | 503,311 ns/op | 859,831 ns/op | +70.83% |
+
+The adversarial case is slower for a correctness reason. With score-only admission and descending PKs, the base reader could wrongly discard the entire second block after filling its heap with first-seen ties. Deterministic PK ordering must admit the second block's smaller PKs and perform the associated replacements and key comparisons.
+
+The patched reader still bounds emitted rows per chunk by `K`; the extra candidate-admission work is not a license for unbounded output. Ascending PK ties can be rejected with a single root-key comparison, which is why the ordering of the adversarial input matters.
+
+This trade-off should be read as the cost of retaining the correct rows, not as a benchmark regression to be “fixed” by restoring first-arrival behavior.
+
+## 8. Verification and remaining acceptance work
+
+The PR's verification record includes:
+
+- unit and race tests across the changed planning, object I/O, reader, block I/O, IVFFlat, compile, comparison, sort, and operator packages;
+- an embedded two-CN SQL regression that forces storage Top-K plans on both CNs and checks the rank-260 candidate cutoff and rank-200 final order;
+- normal and race-enabled two-CN runs;
+- one-CN and two-CN BVT replay, including byte-for-byte repeated `EXPLAIN` captures;
+- static checks across all 18 changed Go packages.
+
+Approval reported Required CI and the exact two-CN BVT selections **13/13 and 58/58** passing. The reviewer did not independently rerun the author's focused cutoff/F64 checks or equivalent-result performance measurements, and this article does not relabel those author-reported results as independent reproduction.
+
+The most important remaining boundary is the original workload. Issue #34122's post-merge follow-up requests an isolated replay of the **715,679-row ANLI TKE case**. The original Nightly run-7 artifact discarded divergent row IDs and scores, so it cannot prove the exact first divergence by itself. Worker-assignment stability tracked by #29319 is a separate concern.
+
+## 9. Retrospective: the engineering lessons
+
+**A deterministic final sort cannot recover rows lost at an earlier cutoff.** Every bounded operator needs the same total order.
+
+**Tie-breaking is part of correctness, not presentation.** When scores tie, row identity determines both membership and order.
+
+**Physical keys require physical comparison semantics.** Binary strings, floats, and composite keys cannot be treated as interchangeable generic values.
+
+**A correctness benchmark should include the worst tie pattern.** The 100%-tied descending-PK case explains both the old false efficiency and the new necessary work.
+
+**Approval is not the end of environment-specific acceptance.** The focused two-CN evidence supports the fix; the original large TKE workload still needs its own replay.
+
+In short, PR #34181 makes IVFFlat POST ranking deterministic by construction. It replaces a collection of score-only, arrival-dependent cutoffs with one identity-aware ordering contract that survives the entire distributed pipeline.
+
+## References
+
+- [PR #34181: make POST ranking deterministic](https://github.com/matrixorigin/matrixone/pull/34181)
+- [Issue #34122](https://github.com/matrixorigin/matrixone/issues/34122)
+- [Substantive commit `6876d09`](https://github.com/matrixorigin/matrixone/commit/6876d09fb3dd30a8c1c820a946282dc906e7f35c)
+- [Final PR head `0d788d5`](https://github.com/matrixorigin/matrixone/commit/0d788d599a26a970438a9fc6867c7398f3b60662)
+- [Merge commit `80c6e35`](https://github.com/matrixorigin/matrixone/commit/80c6e358970bd0ab9b389200d7ede830b5ced139)

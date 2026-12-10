@@ -1,0 +1,146 @@
+---
+slug: "mo-pitr-mo-tool-bundle-pr-2008"
+title: "Delete the Cache That Never Hits: PR #2008 Retrospective"
+published: "2026-12-08"
+tags:
+  - MatrixOne
+  - CI/CD
+  - Performance
+  - PITR
+summary: "How mo-nightly-regression PR #2008 replaces a 1.26 GiB zero-hit cache and in-cluster mo-tool builds with a verified 73.4 MiB off-cluster runtime bundle."
+---
+
+[PR #2008](https://github.com/matrixorigin/mo-nightly-regression/pull/2008), **“perf(pitr): prebuild mo-tool off-cluster for checkpoint dump S3”**, was merged on December 8, 2026. It removes `mo-tool` compilation from the live-cluster `CHECKPOINT DUMP S3 WITH PITR DATA` job and replaces a large ineffective cache with one verified runtime-bundle artifact.
+
+The old design had two compounding costs: building `mo-tool` while holding a live cluster, and maintaining an approximately **1.26 GiB per-commit Actions cache with a 0% hit rate**. The new design builds once off-cluster, packages the binary with required runtime libraries, and downloads a **73.4 MiB** artifact during the test job.
+
+The PITR SQL, restore checks, `mo_br`, `mo-tpcc`, job ordering, and cleanup behavior are unchanged.
+
+## 1. The old cache optimized the wrong thing
+
+The reported baseline overhead for preparing `mo-tool` on-cluster was **16m26s**:
+
+| Step | Cost |
+| --- | ---: |
+| Clone | 15s |
+| Cache restore | 2s |
+| Build | 10m28s |
+| Post-cache save | 5m41s |
+| **Total** | **16m26s** |
+
+A cache that never hits does not eliminate compilation. It adds storage and save time to a build that still runs. The PR therefore removes the cache instead of introducing another layer of cache tuning.
+
+The new artifact is also materially smaller because it contains the runtime requirements rather than the build tree and Go dependency cache. A roughly 1.26 GiB cache becomes a 73.4 MiB bundle—about 17 times smaller in the reported run.
+
+## 2. Move production off the live cluster
+
+The workflow adds `build-mo-tool` on `amd64-mo-guangzhou-medium8`. It needs `docker-image-build`, follows the same schedule/dispatch eligibility as the checkpoint job, and can run in parallel with `SETUP MO TEST ENV` and `SYS RESTORE SYS`.
+
+The producer uses setup-go with dependency caching disabled and checkout credentials disabled. It exports four pieces of identity:
+
+- the attempt-scoped artifact name;
+- the `mo-tool` source commit SHA;
+- the runtime bundle's SHA-256;
+- the inner binary's SHA-256.
+
+The consumer requires this identified artifact. The old inline repository checkout, Go setup, `make mo-tool`, and cache steps are removed rather than retained as a fallback.
+
+That “no silent rebuild” rule keeps both timing and provenance understandable. If the producer fails, the workflow cannot pretend that an unverified local build is equivalent.
+
+## 3. Package the runtime, not just the executable
+
+A Go executable using CGo can still depend on shared libraries after compilation. Copying only `mo-tool` into a clean test image would not prove that the runtime is self-contained.
+
+`script/pitr_mo_tool_bundle.py` uses `ldd` to discover non-system CGo/runtime shared libraries and packages them with `mo-tool`. It uses fast gzip compression for the tarball and uploads with artifact compression disabled to avoid another expensive compression pass.
+
+The bundle receives clean-room smoke checks at production time:
+
+```text
+mo-tool ckp --help
+mo-tool ckp list --help
+mo-tool ckp dump --help
+```
+
+The consumer repeats these checks after installation. This tests not only that bytes arrived intact, but also that the packaged executable can start with its bundled runtime dependencies.
+
+The workflow preserves inherited `LD_LIBRARY_PATH` when invoking the tool. Replacing the environment wholesale could discard paths required by the surrounding test image.
+
+## 4. Verify the bundle before trusting it
+
+The runtime-bundle contract includes several independent checks:
+
+- source commit identity;
+- bundle SHA-256;
+- inner binary SHA-256;
+- regular-file and symlink rules;
+- tar-member traversal and link safety;
+- installation integrity;
+- producer and consumer smoke checks.
+
+These checks address different threats. A valid bundle digest does not make a malicious tar path safe, and a safe tar does not prove that the binary belongs to the requested source commit. The checks are therefore complementary rather than redundant.
+
+The artifact is retained for seven days and named by run and attempt. A rerun can use the successful producer output from an earlier attempt of the same run after verifying its identity.
+
+## 5. Live evidence includes a real rerun
+
+The PR compared baseline run `47233570115` with candidate run `48004526579` on the same MatrixOne commit, `9f67090e6e`.
+
+The off-cluster producer took **12m25s** in Attempt 1. Attempt 2 reused its artifact without rebuilding.
+
+The key consumer-side comparison was:
+
+| Metric | Baseline | Candidate Attempt 2 |
+| --- | ---: | ---: |
+| On-cluster `mo-tool` preparation | 16m26s | **30s** |
+| S3 checkpoint dump/restore workload | 53m22s | 53m46s |
+| Total checkpoint-job cluster hold | **1h10m29s** | **55m05s** |
+
+That is a reported **15m24s (21.8%)** reduction for the checkpoint job. The actual S3 workload duration remained nearly unchanged, which strengthens the interpretation that the saving came from setup removal rather than a different test result.
+
+Attempt 1 failed during setup because of a cold-node CN image-pull timeout; the `mo-tool` producer and cleanup succeeded. After `gh run rerun --failed`, Attempt 2 reused Attempt 1's `mo-tool-linux-amd64-48004526579-1` artifact with SHA-256 verification. This demonstrates the intended rerun path rather than merely documenting it.
+
+## 6. The result is one job improvement, not an all-green run
+
+The candidate workflow did not become fully green. Eleven of thirteen jobs succeeded, including the build jobs, setup, the checkpoint job, and cleanup. Two other jobs failed in the existing 1000-warehouse TPCC transient-disconnect path.
+
+The PR does not modify those jobs, `mo_br`, `mo-tpcc`, or TPCC parameters. Its timing claim is therefore deliberately scoped to `CHECKPOINT DUMP S3 WITH PITR DATA`, not to total workflow success.
+
+Branch coverage has a similar boundary. Live verification covered `main`; `4.2-dev` schedule gating was verified offline. Those are different kinds of evidence and should remain distinct.
+
+## 7. Offline verification and repository scope
+
+The PR changed 11 files. Besides the PITR workflow, it added a 171-line bundle implementation and a 400-line test module, registered `build-mo-tool` with Test Control, and regenerated the manifest and views.
+
+The new test suite contains **13 unit-test methods with seven `subTest` groups**, covering:
+
+- bundle and binary integrity;
+- source-commit mismatch;
+- symlink and traversal rejection;
+- inherited `LD_LIBRARY_PATH` behavior;
+- rerun artifact scoping;
+- schedule and dispatch eligibility.
+
+The PR reported final Test Control Inventory and Linux contract checks passing, plus actionlint, ShellCheck, `bash -n`, and idempotent Test Control generation and validation. These are PR-recorded verification results, not an independent rerun performed for this article.
+
+## 8. Retrospective: the engineering lessons
+
+**A cache with no hits is overhead, not optimization.** Measure hit rate and total cache cost before adding more cache machinery.
+
+**Package for the consumer's runtime.** A compiled binary is not necessarily the complete deployable unit when CGo shared libraries are involved.
+
+**Verify identity, archive safety, and executability separately.** Each check answers a different question about the artifact.
+
+**Test reruns explicitly.** Attempt-2 reuse is a lifecycle contract, and the live rerun supplied direct evidence that it works.
+
+**Scope timing claims to the measured job.** The checkpoint job improved while unrelated TPCC failures remained visible.
+
+In short, PR #2008 replaces a costly cache-and-build ritual with a smaller immutable runtime input. Its strongest evidence is not only the 15-minute job reduction, but the combination of digest checks, clean-room execution, and successful reuse on a real rerun.
+
+## References
+
+- [PR #2008: prebuild mo-tool off-cluster](https://github.com/matrixorigin/mo-nightly-regression/pull/2008)
+- [Issue #2004](https://github.com/matrixorigin/mo-nightly-regression/issues/2004)
+- [Candidate run `48004526579`](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/48004526579)
+- [Baseline run `47233570115`](https://github.com/matrixorigin/mo-nightly-regression/actions/runs/47233570115)
+- [PR head commit `73cbf04`](https://github.com/matrixorigin/mo-nightly-regression/commit/73cbf04ea67b28aeb9fcb626807ef96238c3013f)
+- [Merge commit `b3d27d1`](https://github.com/matrixorigin/mo-nightly-regression/commit/b3d27d152459c48cdf13eff34388c5a3fea6a288)
